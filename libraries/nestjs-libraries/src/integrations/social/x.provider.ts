@@ -524,10 +524,10 @@ export class XProvider extends SocialAbstract implements SocialProvider {
 
     if (codeVerifier.startsWith(X_OAUTH2_PREFIX)) {
       if (!process.env.X_CLIENT_ID) {
-      throw new Error('X OAuth 2.0 client ID is not configured');
-    }
+        throw new Error('X OAuth 2.0 client ID is not configured');
+      }
 
-    const startingClient = new TwitterApi({
+      const startingClient = new TwitterApi({
         clientId: process.env.X_CLIENT_ID!,
         clientSecret: process.env.X_CLIENT_SECRET!,
       });
