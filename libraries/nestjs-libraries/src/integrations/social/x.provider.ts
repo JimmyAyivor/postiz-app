@@ -196,7 +196,11 @@ export class XProvider extends SocialAbstract implements SocialProvider {
         value: 'There must be a maximum of 4 items per post',
       };
     }
-    if (body.includes('Unsupported Authentication')) {
+    if (
+      body.includes('Unsupported Authentication') ||
+      body.includes('invalid_token') ||
+      body.includes('"title":"Unauthorized"')
+    ) {
       return {
         type: 'refresh-token',
         value: 'X authentication has expired, please reconnect your account',
@@ -443,9 +447,12 @@ export class XProvider extends SocialAbstract implements SocialProvider {
       refreshToken: nextRefreshToken,
       expiresIn,
       client,
+      scope,
     } = await startingClient.refreshOAuth2Token(
       refreshToken.slice(X_OAUTH2_PREFIX.length)
     );
+    this.checkScopes([...X_OAUTH2_SCOPES], scope);
+
     const {
       data: { username, profile_image_url, name, id },
     } = await client.v2.me({
@@ -488,7 +495,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     }
 
     if (!process.env.X_API_KEY || !process.env.X_API_SECRET) {
-      throw new Error('X OAuth 2.0 is not configured');
+      throw new Error('X OAuth credentials are not configured');
     }
 
     const client = new TwitterApi({
@@ -521,11 +528,14 @@ export class XProvider extends SocialAbstract implements SocialProvider {
         refreshToken,
         expiresIn,
         client,
+        scope,
       } = await startingClient.loginWithOAuth2({
         code,
         codeVerifier: codeVerifier.slice(X_OAUTH2_PREFIX.length),
         redirectUri: this.getCallbackUrl(),
       });
+      this.checkScopes([...X_OAUTH2_SCOPES], scope);
+
       const {
         data: { username, verified, profile_image_url, name, id },
       } = await client.v2.me({
@@ -539,7 +549,9 @@ export class XProvider extends SocialAbstract implements SocialProvider {
       });
 
       if (!refreshToken) {
-        throw new Error('X did not return an OAuth 2.0 refresh token. Check that offline.access is authorized.');
+        throw new Error(
+          'X did not return an OAuth 2.0 refresh token. Check that offline.access is authorized.'
+        );
       }
 
       return {
