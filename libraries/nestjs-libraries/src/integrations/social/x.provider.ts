@@ -199,7 +199,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     if (
       body.includes('Unsupported Authentication') ||
       body.includes('invalid_token') ||
-      body.includes('"title":"Unauthorized"')
+      body.includes('Unauthorized')
     ) {
       return {
         type: 'refresh-token',
@@ -438,6 +438,10 @@ export class XProvider extends SocialAbstract implements SocialProvider {
       };
     }
 
+    if (!process.env.X_CLIENT_ID) {
+      throw new Error('X OAuth 2.0 client ID is not configured');
+    }
+
     const startingClient = new TwitterApi({
       clientId: process.env.X_CLIENT_ID!,
       clientSecret: process.env.X_CLIENT_SECRET!,
@@ -519,7 +523,11 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     const { code, codeVerifier } = params;
 
     if (codeVerifier.startsWith(X_OAUTH2_PREFIX)) {
-      const startingClient = new TwitterApi({
+      if (!process.env.X_CLIENT_ID) {
+      throw new Error('X OAuth 2.0 client ID is not configured');
+    }
+
+    const startingClient = new TwitterApi({
         clientId: process.env.X_CLIENT_ID!,
         clientSecret: process.env.X_CLIENT_SECRET!,
       });
