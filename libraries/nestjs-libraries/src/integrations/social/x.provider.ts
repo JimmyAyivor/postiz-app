@@ -439,7 +439,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
       };
     }
 
-    if (!process.env.X_CLIENT_ID) {
+    if (!process.env.X_CLIENT_ID || !process.env.X_CLIENT_SECRET) {
       throw new Error('X OAuth 2.0 client ID is not configured');
     }
 
@@ -482,7 +482,10 @@ export class XProvider extends SocialAbstract implements SocialProvider {
 
     // Prefer OAuth 2.0 for new connections. OAuth 1.0a remains available as
     // a compatibility fallback for older X developer apps.
-    if (process.env.X_CLIENT_ID) {
+    if (process.env.X_OAUTH_VERSION === '2') {
+      if (!process.env.X_CLIENT_ID || !process.env.X_CLIENT_SECRET) {
+        throw new Error('X OAuth 2.0 requires X_CLIENT_ID and X_CLIENT_SECRET');
+      }
       const client = new TwitterApi({
         clientId: process.env.X_CLIENT_ID,
         clientSecret: process.env.X_CLIENT_SECRET,
