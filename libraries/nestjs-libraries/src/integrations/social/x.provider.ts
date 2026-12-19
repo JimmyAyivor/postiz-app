@@ -527,7 +527,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     const { code, codeVerifier } = params;
 
     if (codeVerifier.startsWith(X_OAUTH2_PREFIX)) {
-      if (!process.env.X_CLIENT_ID) {
+      if (!process.env.X_CLIENT_ID || !process.env.X_CLIENT_SECRET) {
         throw new Error('X OAuth 2.0 client ID is not configured');
       }
 
