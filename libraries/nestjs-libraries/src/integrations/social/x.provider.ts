@@ -87,6 +87,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
   name = 'X';
   isBetweenSteps = false;
   scopes = [] as string[];
+  refreshRepeat = process.env.X_OAUTH_VERSION === '2';
   stripLinks = () => !!process.env.STRIP_LINKS_FROM_X_POSTS;
   // X rate limits are per user (300 posts / 3 hours), not per app, so the cap
   // only needs to keep bursts polite. With the pending flow the slot is held
@@ -196,11 +197,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
         value: 'There must be a maximum of 4 items per post',
       };
     }
-    if (
-      body.includes('Unsupported Authentication') ||
-      body.includes('invalid_token') ||
-      body.includes('Unauthorized')
-    ) {
+    if (body.includes('Unsupported Authentication')) {
       return {
         type: 'refresh-token',
         value: 'X authentication has expired, please reconnect your account',
@@ -336,6 +333,8 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     id: string,
     fields: { likesAmount: string }
   ) {
+    // @ts-ignore
+    // eslint-disable-next-line prefer-rest-params
     const client = await this.getClient(integration.token);
 
     if (
@@ -406,6 +405,8 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     id: string,
     fields: { likesAmount: string; post: string }
   ) {
+    // @ts-ignore
+    // eslint-disable-next-line prefer-rest-params
     const client = await this.getClient(integration.token);
 
     if (
@@ -438,7 +439,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
       };
     }
 
-    if (!process.env.X_CLIENT_ID || !process.env.X_CLIENT_SECRET) {
+    if (!process.env.X_CLIENT_ID) {
       throw new Error('X OAuth 2.0 client ID is not configured');
     }
 
@@ -481,10 +482,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
 
     // Prefer OAuth 2.0 for new connections. OAuth 1.0a remains available as
     // a compatibility fallback for older X developer apps.
-    if (process.env.X_OAUTH_VERSION === '2') {
-      if (!process.env.X_CLIENT_ID || !process.env.X_CLIENT_SECRET) {
-        throw new Error('X OAuth 2.0 requires X_CLIENT_ID and X_CLIENT_SECRET');
-      }
+    if (process.env.X_CLIENT_ID) {
       const client = new TwitterApi({
         clientId: process.env.X_CLIENT_ID,
         clientSecret: process.env.X_CLIENT_SECRET,
@@ -641,7 +639,6 @@ export class XProvider extends SocialAbstract implements SocialProvider {
       return new TwitterApi(accessToken.slice(X_OAUTH2_PREFIX.length));
     }
 
-    const [accessTokenSplit, accessSecretSplit] = accessToken.split(':');
     return new TwitterApi({
       appKey: process.env.X_API_KEY!,
       appSecret: process.env.X_API_SECRET!,
@@ -1625,11 +1622,10 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     id: string,
     until: string,
     since: string,
-    token = '',
-    page = 0
+    token = ''
   ): Promise<TweetV2[]> => {
     const tweets = await client.v2.userTimeline(id, {
-      'tweet.fields': ['public_metrics'],
+      'tweet.fields': ['id'],
       'user.fields': [],
       'poll.fields': [],
       'place.fields': [],
@@ -1643,44 +1639,31 @@ export class XProvider extends SocialAbstract implements SocialProvider {
 
     const list = tweets.data.data || [];
 
-    // A page can hold fewer than 100 posts while more follow (replies and
-    // reposts are filtered out of it), so page until there is no next_token.
-    // X keeps the latest 3,200 posts of a timeline: 32 pages at most.
     return [
       ...list,
-      ...(tweets.meta.next_token && page < 32
+      ...(list.length === 100 && tweets.meta.next_token
         ? await this.loadAllTweets(
             client,
             id,
             until,
             since,
-            tweets.meta.next_token,
-            page + 1
+            tweets.meta.next_token
           )
         : []),
     ];
   };
 
-  analyticsDays() {
-    return process.env.DISABLE_X_ANALYTICS ? [] : [7, 30, 90];
-  }
-
   async analytics(
     id: string,
     accessToken: string,
-    date: number,
-    offset = 0
+    date: number
   ): Promise<AnalyticsData[]> {
     if (process.env.DISABLE_X_ANALYTICS) {
       return [];
     }
 
-    // offset moves the window back (offset = date is the previous period).
-    // analyticsPreviousPeriod stays off: X bills every request, so loading
-    // the previous period would double the cost of each analytics view
-    const end = dayjs().subtract(offset, 'day');
-    const until = offset ? end : end.endOf('day');
-    const since = end.subtract(date > 100 ? 100 : date, 'day');
+    const until = dayjs().endOf('day');
+    const since = dayjs().subtract(date > 100 ? 100 : date, 'day');
 
     const client = await this.getClient(accessToken);
 
@@ -1699,22 +1682,28 @@ export class XProvider extends SocialAbstract implements SocialProvider {
         return [];
       }
 
-      // the timeline returns each post's metrics, no lookup by ids (which
-      // takes 100 ids at most) is needed
-      const metrics = tweets.reduce(
+      const data = await client.v2.tweets(
+        tweets.map((p) => p.id),
+        {
+          'tweet.fields': ['public_metrics'],
+        }
+      );
+
+      const metrics = data.data.reduce(
         (all, current) => {
-          const counts = current.public_metrics;
           all.impression_count =
-            (all.impression_count || 0) + +(counts?.impression_count || 0);
+            (all.impression_count || 0) +
+            +current.public_metrics.impression_count;
           all.bookmark_count =
-            (all.bookmark_count || 0) + +(counts?.bookmark_count || 0);
-          all.like_count = (all.like_count || 0) + +(counts?.like_count || 0);
+            (all.bookmark_count || 0) + +current.public_metrics.bookmark_count;
+          all.like_count =
+            (all.like_count || 0) + +current.public_metrics.like_count;
           all.quote_count =
-            (all.quote_count || 0) + +(counts?.quote_count || 0);
+            (all.quote_count || 0) + +current.public_metrics.quote_count;
           all.reply_count =
-            (all.reply_count || 0) + +(counts?.reply_count || 0);
+            (all.reply_count || 0) + +current.public_metrics.reply_count;
           all.retweet_count =
-            (all.retweet_count || 0) + +(counts?.retweet_count || 0);
+            (all.retweet_count || 0) + +current.public_metrics.retweet_count;
 
           return all;
         },
@@ -1731,8 +1720,6 @@ export class XProvider extends SocialAbstract implements SocialProvider {
       return Object.entries(metrics).map(([key, value]) => ({
         label: key.replace('_count', '').replace('_', ' ').toUpperCase(),
         percentageChange: 5,
-        // a start and an end value, the window's total: not a daily series
-        notDaily: true,
         data: [
           {
             total: String(0),
