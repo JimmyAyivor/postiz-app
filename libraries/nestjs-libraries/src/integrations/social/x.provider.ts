@@ -31,6 +31,16 @@ import { Rules } from '@gitroom/nestjs-libraries/chat/rules.description.decorato
 import { hasExtension } from '@gitroom/helpers/utils/has.extension';
 import { isAllowedUploadPath } from '@gitroom/helpers/utils/valid.url.path';
 
+const X_OAUTH2_PREFIX = 'oauth2:';
+const X_OAUTH2_SCOPES = [
+  'tweet.read',
+  'tweet.write',
+  'users.read',
+  'media.write',
+  'offline.access',
+  'like.read',
+] as const;
+
 // Travels through the workflow history between postPending, checkPostStatus
 // and finalizePost - keep it small JSON (media ids and the tweet content).
 type XPendingData = {
@@ -186,7 +196,11 @@ export class XProvider extends SocialAbstract implements SocialProvider {
         value: 'There must be a maximum of 4 items per post',
       };
     }
-    if (body.includes('Unsupported Authentication')) {
+    if (
+      body.includes('Unsupported Authentication') ||
+      body.includes('invalid_token') ||
+      body.includes('Unauthorized')
+    ) {
       return {
         type: 'refresh-token',
         value: 'X authentication has expired, please reconnect your account',
@@ -322,15 +336,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     id: string,
     fields: { likesAmount: string }
   ) {
-    // @ts-ignore
-    // eslint-disable-next-line prefer-rest-params
-    const [accessTokenSplit, accessSecretSplit] = integration.token.split(':');
-    const client = new TwitterApi({
-      appKey: process.env.X_API_KEY!,
-      appSecret: process.env.X_API_SECRET!,
-      accessToken: accessTokenSplit,
-      accessSecret: accessSecretSplit,
-    });
+    const client = await this.getClient(integration.token);
 
     if (
       (await client.v2.tweetLikedBy(id)).meta.result_count >=
@@ -357,13 +363,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     postId: string,
     information: any
   ) {
-    const [accessTokenSplit, accessSecretSplit] = integration.token.split(':');
-    const client = new TwitterApi({
-      appKey: process.env.X_API_KEY!,
-      appSecret: process.env.X_API_SECRET!,
-      accessToken: accessTokenSplit,
-      accessSecret: accessSecretSplit,
-    });
+    const client = await this.getClient(integration.token);
 
     const {
       data: { id },
@@ -406,15 +406,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     id: string,
     fields: { likesAmount: string; post: string }
   ) {
-    // @ts-ignore
-    // eslint-disable-next-line prefer-rest-params
-    const [accessTokenSplit, accessSecretSplit] = integration.token.split(':');
-    const client = new TwitterApi({
-      appKey: process.env.X_API_KEY!,
-      appSecret: process.env.X_API_SECRET!,
-      accessToken: accessTokenSplit,
-      accessSecret: accessSecretSplit,
-    });
+    const client = await this.getClient(integration.token);
 
     if (
       (await client.v2.tweetLikedBy(id)).meta.result_count >=
@@ -433,33 +425,96 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     return false;
   }
 
-  async refreshToken(): Promise<AuthTokenDetails> {
+  async refreshToken(refreshToken: string): Promise<AuthTokenDetails> {
+    if (!refreshToken?.startsWith(X_OAUTH2_PREFIX)) {
+      return {
+        id: '',
+        name: '',
+        accessToken: '',
+        refreshToken: '',
+        expiresIn: 0,
+        picture: '',
+        username: '',
+      };
+    }
+
+    if (!process.env.X_CLIENT_ID || !process.env.X_CLIENT_SECRET) {
+      throw new Error('X OAuth 2.0 client ID is not configured');
+    }
+
+    const startingClient = new TwitterApi({
+      clientId: process.env.X_CLIENT_ID!,
+      clientSecret: process.env.X_CLIENT_SECRET!,
+    });
+    const {
+      accessToken,
+      refreshToken: nextRefreshToken,
+      expiresIn,
+      client,
+      scope,
+    } = await startingClient.refreshOAuth2Token(
+      refreshToken.slice(X_OAUTH2_PREFIX.length)
+    );
+    this.checkScopes([...X_OAUTH2_SCOPES], scope);
+
+    const {
+      data: { username, profile_image_url, name, id },
+    } = await client.v2.me({
+      'user.fields': ['username', 'profile_image_url', 'name'],
+    });
+
     return {
-      id: '',
-      name: '',
-      accessToken: '',
-      refreshToken: '',
-      expiresIn: 0,
-      picture: '',
-      username: '',
+      id: String(id),
+      name,
+      accessToken: X_OAUTH2_PREFIX + accessToken,
+      refreshToken:
+        X_OAUTH2_PREFIX +
+        (nextRefreshToken || refreshToken.slice(X_OAUTH2_PREFIX.length)),
+      expiresIn,
+      picture: profile_image_url || '',
+      username,
     };
   }
 
   async generateAuthUrl() {
+    const callbackUrl = this.getCallbackUrl();
+
+    // Prefer OAuth 2.0 for new connections. OAuth 1.0a remains available as
+    // a compatibility fallback for older X developer apps.
+    if (process.env.X_OAUTH_VERSION === '2') {
+      if (!process.env.X_CLIENT_ID || !process.env.X_CLIENT_SECRET) {
+        throw new Error('X OAuth 2.0 requires X_CLIENT_ID and X_CLIENT_SECRET');
+      }
+      const client = new TwitterApi({
+        clientId: process.env.X_CLIENT_ID,
+        clientSecret: process.env.X_CLIENT_SECRET,
+      });
+      const { url, codeVerifier, state } = client.generateOAuth2AuthLink(
+        callbackUrl,
+        { scope: [...X_OAUTH2_SCOPES] }
+      );
+
+      return {
+        url,
+        codeVerifier: X_OAUTH2_PREFIX + codeVerifier,
+        state,
+      };
+    }
+
+    if (!process.env.X_API_KEY || !process.env.X_API_SECRET) {
+      throw new Error('X OAuth credentials are not configured');
+    }
+
     const client = new TwitterApi({
-      appKey: process.env.X_API_KEY!,
-      appSecret: process.env.X_API_SECRET!,
+      appKey: process.env.X_API_KEY,
+      appSecret: process.env.X_API_SECRET,
     });
     const { url, oauth_token, oauth_token_secret } =
-      await client.generateAuthLink(
-        (process.env.X_URL || process.env.FRONTEND_URL) +
-          `/integrations/social/x`,
-        {
-          authAccessType: 'write',
-          linkMode: 'authenticate',
-          forceLogin: false,
-        }
-      );
+      await client.generateAuthLink(callbackUrl, {
+        authAccessType: 'write',
+        linkMode: 'authenticate',
+        forceLogin: false,
+      });
     return {
       url,
       codeVerifier: oauth_token + ':' + oauth_token_secret,
@@ -469,6 +524,66 @@ export class XProvider extends SocialAbstract implements SocialProvider {
 
   async authenticate(params: { code: string; codeVerifier: string }) {
     const { code, codeVerifier } = params;
+
+    if (codeVerifier.startsWith(X_OAUTH2_PREFIX)) {
+      if (!process.env.X_CLIENT_ID) {
+        throw new Error('X OAuth 2.0 client ID is not configured');
+      }
+
+      const startingClient = new TwitterApi({
+        clientId: process.env.X_CLIENT_ID!,
+        clientSecret: process.env.X_CLIENT_SECRET!,
+      });
+      const {
+        accessToken,
+        refreshToken,
+        expiresIn,
+        client,
+        scope,
+      } = await startingClient.loginWithOAuth2({
+        code,
+        codeVerifier: codeVerifier.slice(X_OAUTH2_PREFIX.length),
+        redirectUri: this.getCallbackUrl(),
+      });
+      this.checkScopes([...X_OAUTH2_SCOPES], scope);
+
+      const {
+        data: { username, verified, profile_image_url, name, id },
+      } = await client.v2.me({
+        'user.fields': [
+          'username',
+          'verified',
+          'verified_type',
+          'profile_image_url',
+          'name',
+        ],
+      });
+
+      if (!refreshToken) {
+        throw new Error(
+          'X did not return an OAuth 2.0 refresh token. Check that offline.access is authorized.'
+        );
+      }
+
+      return {
+        id: String(id),
+        accessToken: X_OAUTH2_PREFIX + accessToken,
+        name,
+        refreshToken: X_OAUTH2_PREFIX + refreshToken,
+        expiresIn,
+        picture: profile_image_url || '',
+        username,
+        additionalSettings: [
+          {
+            title: 'Verified',
+            description: 'Is this a verified user? (Premium)',
+            type: 'checkbox' as const,
+            value: verified,
+          },
+        ],
+      };
+    }
+
     const [oauth_token, oauth_token_secret] = codeVerifier.split(':');
 
     const startingClient = new TwitterApi({
@@ -513,7 +628,19 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     };
   }
 
+  private getCallbackUrl() {
+    const baseUrl = process.env.X_URL || process.env.FRONTEND_URL;
+    if (!baseUrl) {
+      throw new Error('X callback URL is not configured');
+    }
+    return `${baseUrl.replace(/\/$/, '')}/integrations/social/x`;
+  }
+
   private async getClient(accessToken: string) {
+    if (accessToken.startsWith(X_OAUTH2_PREFIX)) {
+      return new TwitterApi(accessToken.slice(X_OAUTH2_PREFIX.length));
+    }
+
     const [accessTokenSplit, accessSecretSplit] = accessToken.split(':');
     return new TwitterApi({
       appKey: process.env.X_API_KEY!,
@@ -521,6 +648,19 @@ export class XProvider extends SocialAbstract implements SocialProvider {
       accessToken: accessTokenSplit,
       accessSecret: accessSecretSplit,
     });
+  }
+
+  private getAuthorizationHeader(
+    method: string,
+    url: string,
+    accessToken: string
+  ) {
+    if (accessToken.startsWith(X_OAUTH2_PREFIX)) {
+      return `Bearer ${accessToken.slice(X_OAUTH2_PREFIX.length)}`;
+    }
+
+    const [token, secret] = accessToken.split(':');
+    return this.signOAuth1(method, url, token, secret);
   }
 
   private signOAuth1(
@@ -1178,7 +1318,6 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     pendingData: XPendingData,
     integration: Integration
   ): Promise<PendingCheckResponse> {
-    const [accessTokenSplit, accessSecretSplit] = accessToken.split(':');
     const settings = pendingData.settings || {};
     const coverMediaId = pendingData.coverMediaId;
     // All the post media is embedded in the article body; the cover comes
@@ -1189,12 +1328,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     const draftResponse = await this.fetch(draftUrl, {
       method: 'POST',
       headers: {
-        Authorization: this.signOAuth1(
-          'POST',
-          draftUrl,
-          accessTokenSplit,
-          accessSecretSplit
-        ),
+        Authorization: this.getAuthorizationHeader('POST', draftUrl, accessToken),
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
@@ -1250,12 +1384,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     const publishResponse = await this.fetch(publishUrl, {
       method: 'POST',
       headers: {
-        Authorization: this.signOAuth1(
-          'POST',
-          publishUrl,
-          accessTokenSplit,
-          accessSecretSplit
-        ),
+        Authorization: this.getAuthorizationHeader('POST', publishUrl, accessToken),
         'Content-Type': 'application/json',
       },
     });
@@ -1308,7 +1437,6 @@ export class XProvider extends SocialAbstract implements SocialProvider {
       return this.finalizeArticle(accessToken, pendingData, integration);
     }
 
-    const [accessTokenSplit, accessSecretSplit] = accessToken.split(':');
     const settings = pendingData.settings || {};
     const mediaIds = (pendingData.mediaIds || []).filter((f) => f);
 
@@ -1337,12 +1465,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     const tweetResponse = await this.fetch(tweetUrl, {
       method: 'POST',
       headers: {
-        Authorization: this.signOAuth1(
-          'POST',
-          tweetUrl,
-          accessTokenSplit,
-          accessSecretSplit
-        ),
+        Authorization: this.getAuthorizationHeader('POST', tweetUrl, accessToken),
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(tweetBody),
@@ -1451,7 +1574,6 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     }>[],
     integration: Integration
   ): Promise<PostResponse[]> {
-    const [accessTokenSplit, accessSecretSplit] = accessToken.split(':');
     const client = await this.getClient(accessToken);
     const [commentPost] = postDetails;
 
@@ -1479,12 +1601,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     const tweetResponse = await this.fetch(tweetUrl, {
       method: 'POST',
       headers: {
-        Authorization: this.signOAuth1(
-          'POST',
-          tweetUrl,
-          accessTokenSplit,
-          accessSecretSplit
-        ),
+        Authorization: this.getAuthorizationHeader('POST', tweetUrl, accessToken),
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(tweetBody),
@@ -1508,10 +1625,11 @@ export class XProvider extends SocialAbstract implements SocialProvider {
     id: string,
     until: string,
     since: string,
-    token = ''
+    token = '',
+    page = 0
   ): Promise<TweetV2[]> => {
     const tweets = await client.v2.userTimeline(id, {
-      'tweet.fields': ['id'],
+      'tweet.fields': ['public_metrics'],
       'user.fields': [],
       'poll.fields': [],
       'place.fields': [],
@@ -1525,39 +1643,46 @@ export class XProvider extends SocialAbstract implements SocialProvider {
 
     const list = tweets.data.data || [];
 
+    // A page can hold fewer than 100 posts while more follow (replies and
+    // reposts are filtered out of it), so page until there is no next_token.
+    // X keeps the latest 3,200 posts of a timeline: 32 pages at most.
     return [
       ...list,
-      ...(list.length === 100 && tweets.meta.next_token
+      ...(tweets.meta.next_token && page < 32
         ? await this.loadAllTweets(
             client,
             id,
             until,
             since,
-            tweets.meta.next_token
+            tweets.meta.next_token,
+            page + 1
           )
         : []),
     ];
   };
 
+  analyticsDays() {
+    return process.env.DISABLE_X_ANALYTICS ? [] : [7, 30, 90];
+  }
+
   async analytics(
     id: string,
     accessToken: string,
-    date: number
+    date: number,
+    offset = 0
   ): Promise<AnalyticsData[]> {
     if (process.env.DISABLE_X_ANALYTICS) {
       return [];
     }
 
-    const until = dayjs().endOf('day');
-    const since = dayjs().subtract(date > 100 ? 100 : date, 'day');
+    // offset moves the window back (offset = date is the previous period).
+    // analyticsPreviousPeriod stays off: X bills every request, so loading
+    // the previous period would double the cost of each analytics view
+    const end = dayjs().subtract(offset, 'day');
+    const until = offset ? end : end.endOf('day');
+    const since = end.subtract(date > 100 ? 100 : date, 'day');
 
-    const [accessTokenSplit, accessSecretSplit] = accessToken.split(':');
-    const client = new TwitterApi({
-      appKey: process.env.X_API_KEY!,
-      appSecret: process.env.X_API_SECRET!,
-      accessToken: accessTokenSplit,
-      accessSecret: accessSecretSplit,
-    });
+    const client = await this.getClient(accessToken);
 
     try {
       const tweets = uniqBy(
@@ -1574,28 +1699,22 @@ export class XProvider extends SocialAbstract implements SocialProvider {
         return [];
       }
 
-      const data = await client.v2.tweets(
-        tweets.map((p) => p.id),
-        {
-          'tweet.fields': ['public_metrics'],
-        }
-      );
-
-      const metrics = data.data.reduce(
+      // the timeline returns each post's metrics, no lookup by ids (which
+      // takes 100 ids at most) is needed
+      const metrics = tweets.reduce(
         (all, current) => {
+          const counts = current.public_metrics;
           all.impression_count =
-            (all.impression_count || 0) +
-            +current.public_metrics.impression_count;
+            (all.impression_count || 0) + +(counts?.impression_count || 0);
           all.bookmark_count =
-            (all.bookmark_count || 0) + +current.public_metrics.bookmark_count;
-          all.like_count =
-            (all.like_count || 0) + +current.public_metrics.like_count;
+            (all.bookmark_count || 0) + +(counts?.bookmark_count || 0);
+          all.like_count = (all.like_count || 0) + +(counts?.like_count || 0);
           all.quote_count =
-            (all.quote_count || 0) + +current.public_metrics.quote_count;
+            (all.quote_count || 0) + +(counts?.quote_count || 0);
           all.reply_count =
-            (all.reply_count || 0) + +current.public_metrics.reply_count;
+            (all.reply_count || 0) + +(counts?.reply_count || 0);
           all.retweet_count =
-            (all.retweet_count || 0) + +current.public_metrics.retweet_count;
+            (all.retweet_count || 0) + +(counts?.retweet_count || 0);
 
           return all;
         },
@@ -1612,6 +1731,8 @@ export class XProvider extends SocialAbstract implements SocialProvider {
       return Object.entries(metrics).map(([key, value]) => ({
         label: key.replace('_count', '').replace('_', ' ').toUpperCase(),
         percentageChange: 5,
+        // a start and an end value, the window's total: not a daily series
+        notDaily: true,
         data: [
           {
             total: String(0),
@@ -1641,13 +1762,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
 
     const today = dayjs().format('YYYY-MM-DD');
 
-    const [accessTokenSplit, accessSecretSplit] = accessToken.split(':');
-    const client = new TwitterApi({
-      appKey: process.env.X_API_KEY!,
-      appSecret: process.env.X_API_SECRET!,
-      accessToken: accessTokenSplit,
-      accessSecret: accessSecretSplit,
-    });
+    const client = await this.getClient(accessToken);
 
     try {
       // Fetch the specific tweet with public metrics
@@ -1720,13 +1835,7 @@ export class XProvider extends SocialAbstract implements SocialProvider {
   }
 
   override async mention(token: string, d: { query: string }) {
-    const [accessTokenSplit, accessSecretSplit] = token.split(':');
-    const client = new TwitterApi({
-      appKey: process.env.X_API_KEY!,
-      appSecret: process.env.X_API_SECRET!,
-      accessToken: accessTokenSplit,
-      accessSecret: accessSecretSplit,
-    });
+    const client = await this.getClient(token);
 
     try {
       const data = await client.v2.userByUsername(d.query, {
